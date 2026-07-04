@@ -1,0 +1,88 @@
+import time
+import threading
+import traceback
+from collections import defaultdict
+
+import storage
+import dexscreener
+from config import WATCHLIST_ENTRY_MCAP_USD, POLL_INTERVAL_SECONDS
+
+
+def run_poll_cycle():
+    print("[poller] starting cycle...")
+
+    # 1. Discover candidate mints from DexScreener search/boosts/profiles
+    candidates = dexscreener.discover_candidate_mints()
+    # 2. Merge with mints already on the watchlist so we keep tracking them forever
+    watchlist_mints = set(storage.get_watchlist_mints())
+    all_mints = set(candidates.keys()) | watchlist_mints
+    all_mints = [m for m in all_mints if m]
+
+    if not all_mints:
+        print("[poller] no mints to check this cycle")
+        return
+
+    print(f"[poller] checking {len(all_mints)} mints "
+          f"({len(candidates)} new candidates, {len(watchlist_mints)} on watchlist)")
+
+    # 3. Batch fetch current market data for all of them
+    raw_pairs = dexscreener.get_tokens_batch(all_mints)
+
+    by_mint = defaultdict(list)
+    for pair in raw_pairs:
+        base = pair.get("baseToken", {})
+        mint = base.get("address")
+        if mint:
+            by_mint[mint].append(pair)
+
+    for mint in all_mints:
+        pairs = by_mint.get(mint, [])
+        pair = dexscreener.pick_best_pair_for_mint(pairs)
+        if not pair:
+            continue
+
+        mcap = pair.get("marketCap") or pair.get("fdv") or 0
+        price = None
+        try:
+            price = float(pair.get("priceUsd")) if pair.get("priceUsd") else None
+        except (TypeError, ValueError):
+            price = None
+        liquidity = (pair.get("liquidity") or {}).get("usd") or 0
+        base = pair.get("baseToken", {})
+
+        # Register the token if we haven't seen it, OR if it just crossed the
+        # watchlist entry threshold for the first time.
+        if mint not in watchlist_mints and mcap and mcap >= WATCHLIST_ENTRY_MCAP_USD:
+            storage.upsert_token_discovered(
+                mint=mint,
+                symbol=base.get("symbol") or candidates.get(mint, {}).get("symbol"),
+                name=base.get("name") or candidates.get(mint, {}).get("name"),
+                pair_address=pair.get("pairAddress"),
+                dex_id=pair.get("dexId"),
+                url=pair.get("url"),
+            )
+            watchlist_mints.add(mint)
+
+        if mint in watchlist_mints:
+            storage.record_snapshot(mint, mcap, price, liquidity)
+
+    storage.set_meta("last_poll_ts", str(int(time.time())))
+    print("[poller] cycle complete")
+
+
+def poll_loop(stop_event):
+    storage.init_db()
+    while not stop_event.is_set():
+        try:
+            run_poll_cycle()
+        except Exception:
+            print("[poller] ERROR during poll cycle:")
+            traceback.print_exc()
+        stop_event.wait(POLL_INTERVAL_SECONDS)
+
+
+def start_background_poller():
+    stop_event = threading.Event()
+    thread = threading.Thread(target=poll_loop, args=(stop_event,), daemon=True)
+    thread.start()
+    return stop_event

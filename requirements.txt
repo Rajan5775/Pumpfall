@@ -1,0 +1,121 @@
+import os
+import time
+
+from fastapi import FastAPI, Depends, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.security import HTTPBasic, HTTPBasicCredentials
+from fastapi.staticfiles import StaticFiles
+import secrets as pysecrets
+
+import storage
+import dexscreener
+from poller import start_background_poller
+from config import SITE_PASSWORD, DEFAULT_PEAK_MIN_USD, DEFAULT_CURRENT_MAX_USD, WATCHLIST_ENTRY_MCAP_USD
+
+app = FastAPI(title="Pump Fall Tracker")
+security = HTTPBasic()
+
+FRONTEND_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "frontend")
+
+
+def check_auth(credentials: HTTPBasicCredentials = Depends(security)):
+    # Username doesn't matter, only the password. Personal-use gate, not
+    # bank-grade security -- put this behind HTTPS if you deploy it.
+    correct = pysecrets.compare_digest(credentials.password, SITE_PASSWORD)
+    if not correct:
+        raise HTTPException(status_code=401, detail="Invalid password",
+                             headers={"WWW-Authenticate": "Basic"})
+    return True
+
+
+@app.on_event("startup")
+def startup():
+    storage.init_db()
+    start_background_poller()
+
+
+@app.get("/")
+def index(auth: bool = Depends(check_auth)):
+    return FileResponse(os.path.join(FRONTEND_DIR, "index.html"))
+
+
+@app.get("/api/tokens")
+def api_tokens(
+    peak_min: float = DEFAULT_PEAK_MIN_USD,
+    current_max: float = DEFAULT_CURRENT_MAX_USD,
+    auth: bool = Depends(check_auth),
+):
+    tokens = storage.get_all_tokens()
+    fallen = []
+    for t in tokens:
+        peak = t.get("peak_mcap_usd") or 0
+        current = t.get("latest_mcap_usd") or 0
+        if peak >= peak_min and current <= current_max:
+            drawdown_pct = round((1 - (current / peak)) * 100, 2) if peak else None
+            fallen.append({**t, "drawdown_pct": drawdown_pct})
+    fallen.sort(key=lambda x: x["peak_mcap_usd"], reverse=True)
+    return {
+        "count": len(fallen),
+        "total_tracked": len(tokens),
+        "last_poll_ts": storage.get_meta("last_poll_ts"),
+        "tokens": fallen,
+    }
+
+
+@app.get("/api/tokens/all")
+def api_tokens_all(auth: bool = Depends(check_auth)):
+    return {"tokens": storage.get_all_tokens(), "last_poll_ts": storage.get_meta("last_poll_ts")}
+
+
+@app.get("/api/token/{mint}/history")
+def api_token_history(mint: str, auth: bool = Depends(check_auth)):
+    return {"mint": mint, "history": storage.get_history(mint)}
+
+
+@app.post("/api/track/{mint}")
+def api_track_mint(mint: str, auth: bool = Depends(check_auth)):
+    """Manually add a specific mint address to the watchlist right now."""
+    raw_pairs = dexscreener.get_tokens_batch([mint])
+    pairs = [p for p in raw_pairs if (p.get("baseToken", {}).get("address") == mint)]
+    pair = dexscreener.pick_best_pair_for_mint(pairs)
+    if not pair:
+        raise HTTPException(status_code=404, detail="DexScreener has no pair data for this mint yet.")
+
+    base = pair.get("baseToken", {})
+    mcap = pair.get("marketCap") or pair.get("fdv") or 0
+    price = None
+    try:
+        price = float(pair.get("priceUsd")) if pair.get("priceUsd") else None
+    except (TypeError, ValueError):
+        pass
+    liquidity = (pair.get("liquidity") or {}).get("usd") or 0
+
+    storage.upsert_token_discovered(
+        mint=mint,
+        symbol=base.get("symbol"),
+        name=base.get("name"),
+        pair_address=pair.get("pairAddress"),
+        dex_id=pair.get("dexId"),
+        url=pair.get("url"),
+    )
+    storage.record_snapshot(mint, mcap, price, liquidity)
+    return {"status": "tracking", "mint": mint, "current_mcap_usd": mcap}
+
+
+@app.post("/api/archive/{mint}")
+def api_archive_mint(mint: str, auth: bool = Depends(check_auth)):
+    storage.archive_token(mint, archived=1)
+    return {"status": "archived", "mint": mint}
+
+
+@app.get("/api/config")
+def api_config(auth: bool = Depends(check_auth)):
+    return {
+        "default_peak_min_usd": DEFAULT_PEAK_MIN_USD,
+        "default_current_max_usd": DEFAULT_CURRENT_MAX_USD,
+        "watchlist_entry_mcap_usd": WATCHLIST_ENTRY_MCAP_USD,
+        "server_time": int(time.time()),
+    }
+
+
+app.mount("/static", StaticFiles(directory=FRONTEND_DIR), name="static")
